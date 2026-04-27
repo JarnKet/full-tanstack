@@ -1,83 +1,163 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { useRef, useState } from 'react'
+import { StreamProcessor } from '@tanstack/ai'
+import type { UIMessage } from '@tanstack/ai'
+import { useEffect, useRef, useState } from 'react'
 
 export const Route = createFileRoute('/demo/tanstack-ai')({
   component: TanStackAIDemo,
 })
 
-type Message = { id: number; role: 'user' | 'assistant'; content: string; done: boolean }
-
-const RESPONSES: Record<string, string> = {
-  default:
-    "I'm a simulated AI assistant running entirely in the browser — no real API call is made. This demo shows how you'd wire up streaming AI responses with TanStack Query for state management.",
-  tanstack:
-    'TanStack is a collection of open-source libraries for web applications. The core ones are: **Query** (async state), **Router** (type-safe routing), **Table** (headless tables), **Form** (form state), **Virtual** (virtualization), **Store** (reactive state), **Pacer** (rate limiting), and **DB** (optimistic client-side database).',
-  query:
-    'TanStack Query manages server state: it fetches, caches, and synchronizes data. Key concepts: `useQuery` for reads, `useMutation` for writes, automatic background refetching, stale-while-revalidate caching, and query invalidation.',
-  router:
-    'TanStack Router is a fully type-safe router for React. Features: file-based routing, type-safe `Link` and `useNavigate`, search param validation, route loaders for data fetching, intent-based preloading, and SSR support via TanStack Start.',
-  pacer:
-    'TanStack Pacer provides rate-limiting utilities: `debounce` (delay until idle), `throttle` (limit frequency), `rateLimit` (cap calls per window), and async variants with queuing and retry logic.',
-  help: 'Try asking about: tanstack, query, router, form, table, virtual, store, pacer, or db.',
-}
-
-function pickResponse(input: string): string {
-  const lower = input.toLowerCase()
-  for (const key of Object.keys(RESPONSES)) {
-    if (key !== 'default' && lower.includes(key)) return RESPONSES[key]
-  }
-  return RESPONSES.default
-}
-
-async function* streamText(text: string): AsyncGenerator<string> {
-  const words = text.split(' ')
-  for (const word of words) {
-    await new Promise((r) => setTimeout(r, 40 + Math.random() * 40))
-    yield word + ' '
+async function* parseSSE(response: Response): AsyncGenerator<unknown> {
+  const reader = response.body!.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const parts = buffer.split('\n\n')
+      buffer = parts.pop() ?? ''
+      for (const part of parts) {
+        for (const line of part.split('\n')) {
+          if (line.startsWith('data: ')) {
+            const raw = line.slice(6).trim()
+            if (raw) {
+              try {
+                yield JSON.parse(raw)
+              } catch {}
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
   }
 }
 
-let nextId = 4
+const QUICK_PROMPTS = [
+  'What is TanStack?',
+  'Explain TanStack Query',
+  'How does TanStack Router work?',
+  'When should I use TanStack Form?',
+]
+
+function MessageBubble({ msg, isStreaming }: { msg: UIMessage; isStreaming: boolean }) {
+  const isUser = msg.role === 'user'
+  const text = msg.parts
+    .filter((p) => p.type === 'text')
+    .map((p) => (p as { type: 'text'; content: string }).content)
+    .join('')
+
+  return (
+    <div className={`flex gap-3 ${isUser ? 'flex-row-reverse' : ''}`}>
+      <div
+        className="h-8 w-8 flex-shrink-0 rounded-full flex items-center justify-center text-sm"
+        style={{
+          background: isUser ? '#3b82f633' : '#a855f733',
+          border: `1px solid ${isUser ? '#3b82f666' : '#a855f766'}`,
+        }}
+      >
+        {isUser ? '👤' : '✦'}
+      </div>
+      <div
+        className="max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-relaxed"
+        style={{
+          background: isUser ? '#a855f722' : '#ffffff0d',
+          border: `1px solid ${isUser ? '#a855f744' : '#ffffff1a'}`,
+          color: isUser ? '#e9d5ff' : '#ffffffcc',
+        }}
+      >
+        {text || (
+          <span className="text-white/30 italic">Thinking…</span>
+        )}
+        {!isUser && isStreaming && !text && (
+          <span className="ml-1 inline-block h-4 w-0.5 animate-pulse bg-purple-400" />
+        )}
+        {!isUser && isStreaming && text && (
+          <span className="ml-1 inline-block h-3.5 w-0.5 animate-pulse bg-purple-400 align-middle" />
+        )}
+      </div>
+    </div>
+  )
+}
 
 function TanStackAIDemo() {
-  const [messages, setMessages] = useState<Array<Message>>([
-    { id: 1, role: 'assistant', content: 'Hello! I\'m a demo AI. Ask me anything about TanStack libraries.', done: true },
-  ])
+  const [messages, setMessages] = useState<Array<UIMessage>>([])
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const abortRef = useRef<AbortController | null>(null)
 
-  async function send() {
-    const text = input.trim()
-    if (!text || streaming) return
+  const processorRef = useRef(
+    new StreamProcessor({
+      events: {
+        onMessagesChange: (msgs) => setMessages([...msgs]),
+        onStreamStart: () => {
+          setStreaming(true)
+          setError(null)
+        },
+        onStreamEnd: () => setStreaming(false),
+        onError: (err) => {
+          setError(err.message)
+          setStreaming(false)
+        },
+      },
+    }),
+  )
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+
+  async function send(text?: string) {
+    const content = (text ?? input).trim()
+    if (!content || streaming) return
     setInput('')
-    setStreaming(true)
+    setError(null)
 
-    const userMsg: Message = { id: nextId++, role: 'user', content: text, done: true }
-    const botId = nextId++
-    const botMsg: Message = { id: botId, role: 'assistant', content: '', done: false }
+    const processor = processorRef.current
+    processor.addUserMessage(content)
 
-    setMessages((prev) => [...prev, userMsg, botMsg])
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    abortRef.current = new AbortController()
 
-    const response = pickResponse(text)
-    let accumulated = ''
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: processor.getMessages() }),
+        signal: abortRef.current.signal,
+      })
 
-    for await (const chunk of streamText(response)) {
-      accumulated += chunk
-      setMessages((prev) =>
-        prev.map((m) => (m.id === botId ? { ...m, content: accumulated } : m)),
-      )
+      if (!response.ok) {
+        const text = await response.text()
+        throw new Error(`${response.status}: ${text || response.statusText}`)
+      }
+
+      await processor.process(parseSSE(response))
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setError((err as Error).message)
+        setStreaming(false)
+      }
     }
-
-    setMessages((prev) =>
-      prev.map((m) => (m.id === botId ? { ...m, done: true } : m)),
-    )
-    setStreaming(false)
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }
 
-  function handleKeyDown(e: React.KeyboardEvent) {
+  function stop() {
+    abortRef.current?.abort()
+    setStreaming(false)
+  }
+
+  function clear() {
+    stop()
+    processorRef.current.setMessages([])
+    setMessages([])
+    setError(null)
+  }
+
+  function handleKey(e: React.KeyboardEvent) {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       send()
@@ -97,49 +177,56 @@ function TanStackAIDemo() {
           <span className="rounded-full border border-purple-500/40 bg-purple-500/20 px-3 py-1 text-xs font-bold uppercase tracking-widest text-purple-400 shadow-[0_0_12px_#a855f744]">
             AI
           </span>
-          <h1 className="mt-3 text-3xl font-bold text-white">AI Streaming</h1>
+          <h1 className="mt-3 text-3xl font-bold text-white">TanStack AI</h1>
           <p className="mt-1 text-white/60">
-            Simulated streaming AI responses — pair with TanStack Query for real AI state management.
+            Real streaming chat via{' '}
+            <span className="font-mono text-purple-400/80">@tanstack/ai</span> +{' '}
+            <span className="font-mono text-purple-400/80">openaiText</span> adapter +{' '}
+            <span className="font-mono text-purple-400/80">StreamProcessor</span>.
           </p>
         </div>
 
         <div className="flex flex-col rounded-2xl border border-white/10 bg-black/50 shadow-xl backdrop-blur-md overflow-hidden">
           <div className="flex items-center gap-2 border-b border-white/10 px-5 py-3">
-            <div className="h-2.5 w-2.5 rounded-full bg-purple-400 shadow-[0_0_8px_#a855f7]" />
-            <span className="text-sm font-medium text-white/70">TanStack AI Demo</span>
-            <span className="ml-auto text-xs text-white/30">Simulated — no real API</span>
+            <div
+              className="h-2.5 w-2.5 rounded-full shadow-[0_0_8px_#a855f7]"
+              style={{ background: streaming ? '#a855f7' : '#ffffff33' }}
+            />
+            <span className="text-sm font-medium text-white/70">
+              {streaming ? 'Streaming…' : 'gpt-4o-mini'}
+            </span>
+            {messages.length > 0 && (
+              <button
+                onClick={clear}
+                className="ml-auto text-xs text-white/30 hover:text-white/60 transition"
+              >
+                Clear
+              </button>
+            )}
           </div>
 
-          <div className="flex flex-col gap-4 overflow-y-auto p-5" style={{ height: 400 }}>
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`flex gap-3 ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}
-              >
-                <div
-                  className="h-8 w-8 flex-shrink-0 rounded-full flex items-center justify-center text-sm"
-                  style={{
-                    background: msg.role === 'assistant' ? '#a855f733' : '#3b82f633',
-                    border: `1px solid ${msg.role === 'assistant' ? '#a855f766' : '#3b82f666'}`,
-                  }}
-                >
-                  {msg.role === 'assistant' ? '🤖' : '👤'}
-                </div>
-                <div
-                  className="max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-relaxed"
-                  style={{
-                    background: msg.role === 'assistant' ? '#ffffff0d' : '#a855f722',
-                    border: `1px solid ${msg.role === 'assistant' ? '#ffffff1a' : '#a855f744'}`,
-                    color: msg.role === 'assistant' ? '#ffffffcc' : '#e9d5ff',
-                  }}
-                >
-                  {msg.content}
-                  {!msg.done && (
-                    <span className="ml-1 inline-block h-4 w-0.5 animate-pulse bg-purple-400" />
-                  )}
-                </div>
+          <div className="flex flex-col gap-4 overflow-y-auto p-5" style={{ minHeight: 320, maxHeight: 480 }}>
+            {messages.length === 0 ? (
+              <div className="flex flex-col items-center justify-center h-40 gap-2">
+                <span className="text-3xl">✦</span>
+                <p className="text-sm text-white/30">Ask me anything about TanStack</p>
               </div>
-            ))}
+            ) : (
+              messages.map((msg, i) => (
+                <MessageBubble
+                  key={msg.id}
+                  msg={msg}
+                  isStreaming={streaming && i === messages.length - 1 && msg.role === 'assistant'}
+                />
+              ))
+            )}
+
+            {error && (
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-400">
+                {error}
+              </div>
+            )}
+
             <div ref={bottomRef} />
           </div>
 
@@ -148,33 +235,48 @@ function TanStackAIDemo() {
               <textarea
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKeyDown}
+                onKeyDown={handleKey}
                 placeholder="Ask about TanStack… (Enter to send)"
                 rows={1}
                 disabled={streaming}
                 className="flex-1 resize-none rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-sm text-white placeholder-white/30 outline-none focus:border-purple-400/60 focus:ring-1 focus:ring-purple-400/40 disabled:opacity-50"
               />
-              <button
-                onClick={send}
-                disabled={!input.trim() || streaming}
-                className="rounded-xl bg-purple-500/70 px-4 py-2.5 font-semibold text-white transition hover:bg-purple-500 disabled:opacity-40"
-              >
-                {streaming ? '…' : '↑'}
-              </button>
-            </div>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {['What is TanStack?', 'Explain TanStack Query', 'How does Pacer work?', 'Tell me about Router'].map((s) => (
+              {streaming ? (
                 <button
-                  key={s}
-                  onClick={() => { setInput(s); }}
+                  onClick={stop}
+                  className="rounded-xl border border-red-500/40 bg-red-500/20 px-4 py-2.5 text-sm font-semibold text-red-300 transition hover:bg-red-500/30"
+                >
+                  ■
+                </button>
+              ) : (
+                <button
+                  onClick={() => send()}
+                  disabled={!input.trim()}
+                  className="rounded-xl bg-purple-500/70 px-4 py-2.5 font-semibold text-white transition hover:bg-purple-500 disabled:opacity-40"
+                >
+                  ↑
+                </button>
+              )}
+            </div>
+
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {QUICK_PROMPTS.map((p) => (
+                <button
+                  key={p}
+                  onClick={() => send(p)}
                   disabled={streaming}
                   className="rounded-full border border-purple-500/30 bg-purple-500/10 px-2.5 py-1 text-xs text-purple-300 hover:bg-purple-500/20 transition disabled:opacity-40"
                 >
-                  {s}
+                  {p}
                 </button>
               ))}
             </div>
           </div>
+        </div>
+
+        <div className="mt-4 rounded-xl border border-white/10 bg-black/30 p-4 text-xs text-white/30 backdrop-blur-md font-mono space-y-1">
+          <p>Server: <span className="text-purple-400/70">createAPIFileRoute('/api/chat')</span> → <span className="text-purple-400/70">chat() + toServerSentEventsResponse()</span></p>
+          <p>Client: <span className="text-purple-400/70">StreamProcessor</span> + <span className="text-purple-400/70">parseSSE()</span> → <span className="text-purple-400/70">processor.process(stream)</span></p>
         </div>
       </div>
     </div>
